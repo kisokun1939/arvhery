@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>弓の軌道チェック</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #fff; font-family: system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; }
+  canvas { flex: 1; min-height: 0; width: 100%; object-fit: contain; touch-action: manipulation; }
+  #panel { padding: 8px 10px calc(8px + env(safe-area-inset-bottom, 0px)); }
+  button, input { font-size: 16px; }
+  button { padding: 10px 12px; border: 3px solid #ddd; border-radius: 8px; background: #ddd; color: #000; }
+  button.on { border-color: #00e5ff; }
+  label { display: block; margin: 8px 0; }
+  input[type=number] { width: 5em; }
+  #msg { margin: 0 0 6px; min-height: 1.4em; }
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<div id="panel">
+  <p id="msg" role="status">カメラを開始してください</p>
+  <button id="start">カメラを開始</button>
+  <button id="pick">マーカーを指定(上→下)</button>
+  <details>
+    <summary>許容誤差の設定</summary>
+    <label>位置 ±<input id="tolPos" type="number" value="3" min="0.5" step="0.5"> cm</label>
+    <label>角度 ±<input id="tolAng" type="number" value="3" min="0.5" step="0.5"> 度</label>
+    <label>マーカー間の実距離 <input id="len" type="number" value="160" min="10"> cm</label>
+    <label>色の許容幅 <input id="tolHue" type="range" min="5" max="40" value="15"></label>
+  </details>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const canvas = $('view'), ctx = canvas.getContext('2d', { willReadFrequently: true });
+const video = document.createElement('video');
+video.muted = true; video.playsInline = true;
+const markers = [null, null];
+let picking = -1, audio, lastBeep = 0;
+
+for (const id of ['tolPos', 'tolAng', 'len', 'tolHue']) {
+  try { const v = localStorage.getItem(id); if (v) $(id).value = v; } catch {}
+  $(id).addEventListener('change', () => { try { localStorage.setItem(id, $(id).value); } catch {} });
+}
+
+$('start').onclick = async () => {
+  try {
+    audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+    audio.resume();
+    video.srcObject = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+    await video.play();
+    $('start').hidden = true;
+    $('msg').textContent = '色を登録してください';
+    requestAnimationFrame(loop);
+  } catch (e) {
+    $('msg').textContent = 'カメラを開始できません(' + e.name + ')';
+  }
+};
+
+$('pick').onclick = () => {
+  if (!video.videoWidth) return;
+  picking = 0; markers[0] = markers[1] = null;
+  $('pick').classList.add('on');
+  $('msg').textContent = '上のマーカーをタップしてください';
+};
+
+canvas.addEventListener('pointerdown', ev => {
+  if (picking < 0 || !video.videoWidth) return;
+  const r = canvas.getBoundingClientRect();
+  const k = Math.min(r.width / canvas.width, r.height / canvas.height);
+  const x = Math.round((ev.clientX - r.left - (r.width - canvas.width * k) / 2) / k);
+  const y = Math.round((ev.clientY - r.top - (r.height - canvas.height * k) / 2) / k);
+  if (x < 0 || y < 0 || x >= canvas.width || y >= canvas.height) return;
+  drawFrame();
+  const d = ctx.getImageData(x - 2, y - 2, 5, 5).data;
+  let R = 0, G = 0, B = 0;
+  for (let i = 0; i < d.length; i += 4) { R += d[i]; G += d[i+1]; B += d[i+2]; }
+  const [h, s, v] = hsv(R / 25, G / 25, B / 25);
+  markers[picking] = { h, s, v, x, y, lost: 0 };
+  if (picking === 0) {
+    picking = 1;
+    $('msg').textContent = '下のマーカーをタップしてください';
+  } else {
+    picking = -1;
+    $('pick').classList.remove('on');
+    $('msg').textContent = '追跡中';
+  }
+});
+
+function hsv(r, g, b) {
+  const max = Math.max(r, g, b), d = max - Math.min(r, g, b);
+  let h = 0;
+  if (d) h = max === r ? (g - b) / d : max === g ? (b - r) / d + 2 : (r - g) / d + 4;
+  return [(h * 60 + 360) % 360, max ? d / max : 0, max / 255];
+}
+
+function drawFrame() {
+  const k = Math.min(1, 960 / Math.max(video.videoWidth, video.videoHeight));
+  const W = Math.round(video.videoWidth * k), H = Math.round(video.videoHeight * k);
+  if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; }
+  ctx.save(); ctx.translate(W, 0); ctx.scale(-1, 1); // 鏡表示(座標もこの向き)
+  ctx.drawImage(video, 0, 0, W, H);
+  ctx.restore();
+}
+
+// 前回位置の周りで、色が一致する最大のかたまりの重心を求める
+function track(m, other, isUpper) {
+  const R = 60 + m.lost * 30, tol = +$('tolHue').value;
+  const x0 = Math.max(0, Math.round(m.x - R)), y0 = Math.max(0, Math.round(m.y - R));
+  const w = Math.min(canvas.width, Math.round(m.x + R)) - x0;
+  const h = Math.min(canvas.height, Math.round(m.y + R)) - y0;
+  const d = ctx.getImageData(x0, y0, w, h).data, mask = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) {
+    const [H, S, V] = hsv(d[4*i], d[4*i+1], d[4*i+2]);
+    const dh = Math.abs(H - m.h);
+    if (Math.min(dh, 360 - dh) <= tol && S >= m.s * 0.6 && V >= m.v * 0.5) mask[i] = 1;
+  }
+  let best = null;
+  for (let i = 0; i < w * h; i++) {
+    if (!mask[i]) continue;
+    const stack = [i]; mask[i] = 0;
+    let n = 0, sx = 0, sy = 0;
+    while (stack.length) {
+      const p = stack.pop(), px = p % w, py = (p - px) / w;
+      n++; sx += px; sy += py;
+      for (const q of [px > 0 ? p-1 : -1, px < w-1 ? p+1 : -1, p-w, p+w])
+        if (mask[q]) { mask[q] = 0; stack.push(q); }
+    }
+    const x = x0 + sx / n, y = y0 + sy / n;
+    // 同じ色なので、もう一方の点の近くや上下が逆になる候補は除く
+    if (other && (Math.hypot(x - other.x, y - other.y) < 30 || (isUpper ? y >= other.y : y <= other.y))) continue;
+    if (n >= 8 && (!best || n > best.n)) best = { n, x, y };
+  }
+  if (best) { m.x = best.x; m.y = best.y; m.lost = 0; } else m.lost++;
+}
+
+function line(x1, y1, x2, y2, color) {
+  ctx.strokeStyle = color; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+}
+
+function beep() {
+  if (performance.now() - lastBeep < 400) return;
+  lastBeep = performance.now();
+  const o = audio.createOscillator(), g = audio.createGain();
+  g.gain.value = 0.2; o.frequency.value = 880;
+  o.connect(g).connect(audio.destination);
+  o.start(); o.stop(audio.currentTime + 0.15);
+}
+
+function loop() {
+  requestAnimationFrame(loop);
+  if (!video.videoWidth) return;
+  drawFrame();
+  markers.forEach((m, i) => m && track(m, markers[1 - i], i === 0));
+  const W = canvas.width, H = canvas.height, [u, l] = markers;
+  line(W / 2, 0, W / 2, H, '#00e5ff');
+  markers.forEach(m => {
+    if (!m || m.lost) return;
+    ctx.strokeStyle = '#fff'; ctx.beginPath(); ctx.arc(m.x, m.y, 10, 0, 7); ctx.stroke();
+  });
+  if (!u || !l) return;
+  if (u.lost || l.lost) { $('msg').textContent = 'マーカーを探しています'; return; }
+  const px = Math.hypot(u.x - l.x, u.y - l.y);
+  if (px < 20) { $('msg').textContent = '上下の点が近すぎます。色を登録し直してください'; return; }
+  const cmPerPx = +$('len').value / px;
+  const e = ((u.x + l.x) / 2 - W / 2) * cmPerPx;
+  const a = Math.atan2(u.x - l.x, l.y - u.y) * 180 / Math.PI;
+  const badPos = Math.abs(e) > +$('tolPos').value, badAng = Math.abs(a) > +$('tolAng').value;
+  const band = +$('tolPos').value / cmPerPx;
+  line(W / 2 - band, 0, W / 2 - band, H, '#ffd400');
+  line(W / 2 + band, 0, W / 2 + band, H, '#ffd400');
+  line(u.x, u.y, l.x, l.y, badPos || badAng ? '#ff3b30' : '#34c759');
+  $('msg').textContent = `位置 ${e.toFixed(1)}cm ${badPos ? '×' : '○'} / 角度 ${a.toFixed(1)}度 ${badAng ? '×' : '○'}`;
+  if (badPos || badAng) beep();
+}
+</script>
+</body>
+</html>
